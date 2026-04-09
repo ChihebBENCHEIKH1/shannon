@@ -16,6 +16,7 @@ import { isSpendingCapBehavior } from '../utils/billing-detection.js';
 import { formatTimestamp } from '../utils/formatting.js';
 import { Timer } from '../utils/metrics.js';
 import { createAuditLogger } from './audit-logger.js';
+import { type CliExecutorOptions, executeViaCli } from './cli-executor.js';
 import { dispatchMessage } from './message-handlers.js';
 import { type ModelTier, resolveModel } from './models.js';
 import { detectExecutionContext, formatCompletionMessage, formatErrorOutput } from './output-formatters.js';
@@ -204,13 +205,21 @@ export async function runClaudePrompt(
   progress.start();
 
   try {
-    // 6. Process the message stream
-    const messageLoopResult = await processMessageStream(
-      fullPrompt,
-      options,
-      { execContext, description, progress, auditLogger, logger },
-      timer,
-    );
+    // 6. Process the message stream (SDK or CLI backend)
+    const useCliBackend = process.env.SHANNON_CLI_MODE === '1' || process.env.SHANNON_CLI_MODE === 'true';
+    const messageLoopResult = useCliBackend
+      ? await processCliMessageStream(
+          fullPrompt,
+          { model: resolveModel(modelTier), maxTurns: 10_000, cwd: sourceDir, env: sdkEnv, modelTier },
+          { execContext, description, progress, auditLogger, logger },
+          timer,
+        )
+      : await processMessageStream(
+          fullPrompt,
+          options,
+          { execContext, description, progress, auditLogger, logger },
+          timer,
+        );
 
     turnCount = messageLoopResult.turnCount;
     result = messageLoopResult.result;
@@ -360,5 +369,66 @@ async function processMessageStream(
     cost,
     model,
     ...(structuredOutput !== undefined && { structuredOutput }),
+  };
+}
+
+async function processCliMessageStream(
+  fullPrompt: string,
+  options: CliExecutorOptions,
+  deps: MessageLoopDeps,
+  timer: Timer,
+): Promise<MessageLoopResult> {
+  const { execContext, description, progress, auditLogger, logger } = deps;
+  const HEARTBEAT_INTERVAL = 30000;
+
+  let localTurnCount = 0;
+  let localApiErrorDetected = false;
+  let localModel: string | undefined;
+  let lastHeartbeat = Date.now();
+
+  const cliResult = await executeViaCli(fullPrompt, options, async (message) => {
+    const now = Date.now();
+    if (global.SHANNON_DISABLE_LOADER && now - lastHeartbeat > HEARTBEAT_INTERVAL) {
+      logger.info(
+        `[${Math.floor((now - timer.startTime) / 1000)}s] ${description} running... (Turn ${localTurnCount})`,
+      );
+      lastHeartbeat = now;
+    }
+
+    const type = message.type as string | undefined;
+
+    if (type === 'assistant') {
+      localTurnCount++;
+    }
+
+    const dispatchResult = await dispatchMessage(message as { type: string; subtype?: string }, localTurnCount, {
+      execContext,
+      description,
+      progress,
+      auditLogger,
+      logger,
+    });
+
+    if (dispatchResult.type === 'throw') {
+      throw dispatchResult.error;
+    }
+
+    if (dispatchResult.type === 'continue') {
+      if (dispatchResult.apiErrorDetected) {
+        localApiErrorDetected = true;
+      }
+      if (dispatchResult.model) {
+        localModel = getActualModelName(dispatchResult.model);
+      }
+    }
+  });
+
+  return {
+    turnCount: cliResult.turnCount || localTurnCount,
+    result: cliResult.result,
+    apiErrorDetected: localApiErrorDetected || cliResult.apiErrorDetected,
+    cost: cliResult.cost,
+    model: localModel || cliResult.model,
+    ...(cliResult.structuredOutput !== undefined && { structuredOutput: cliResult.structuredOutput }),
   };
 }
